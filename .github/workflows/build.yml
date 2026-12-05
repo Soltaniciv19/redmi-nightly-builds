@@ -1,115 +1,78 @@
-name: Build Redmi Note 10 Pro Linux Image
+name: Build nightly images
 
 on:
+  push:
   workflow_dispatch:
+  schedule:
+    - cron: '0 0 * * 5'
 
-permissions:
-  contents: read
+env:
+  KERNEL_BRANCH: next
 
 jobs:
   build-image:
-    runs-on: ubuntu-latest
-    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["default"]
 
-    defaults:
-      run:
-        shell: bash
+    runs-on: ubuntu-latest
 
     steps:
-      # 1. Checkout repository
       - name: Check out build configurations
         uses: actions/checkout@v4
 
-      # 2. Configure build environment
       - name: Substitute placeholders in configs
         run: |
-          find . -type f -name "*.cfg" \
-            -exec sed -i \
-            "s|HOME|$HOME|g;s|NPROC|$(nproc)|g" {} +
+          find . -type f -name "*.cfg" -exec sed -i "s|HOME|$(echo $HOME)|;s|NPROC|$(nproc)|" {} +
 
-      # 3. Install pmbootstrap
       - name: Install pmbootstrap from git
         run: |
-          git clone --depth=1 \
-            https://gitlab.postmarketos.org/postmarketOS/pmbootstrap.git
-
+          git clone --depth=1 https://gitlab.postmarketos.org/postmarketOS/pmbootstrap.git
           mkdir -p ~/.local/bin
-          mkdir -p ~/.config
+          ln -s "$PWD/pmbootstrap/pmbootstrap.py" ~/.local/bin/pmbootstrap
+          pmbootstrap --version
 
-          ln -sf "$PWD/pmbootstrap/pmbootstrap.py" \
-            ~/.local/bin/pmbootstrap
-
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-
-          ~/.local/bin/pmbootstrap --version
-
-      # 4. Set up custom SM7150 packages
       - name: Set up pmaports
         run: |
-          printf '\n\n' | pmbootstrap init || true
+          echo -e '\n\n' | pmbootstrap init || true
+          cd ~/.local/var/pmbootstrap/cache_git/pmaports
+          git remote add sm7150 https://github.com/sm7150-mainline/pmaports.git
+          DEFAULT_BRANCH=$(git remote show sm7150 | awk '/HEAD branch/ {print $NF}')
+          git fetch sm7150 $DEFAULT_BRANCH
+          git reset --hard sm7150/$DEFAULT_BRANCH
 
-          PORTS="$HOME/.local/var/pmbootstrap/cache_git/pmaports"
-
-          test -d "$PORTS/.git"
-
-          cd "$PORTS"
-
-          git remote add sm7150 \
-            https://github.com/sm7150-mainline/pmaports.git
-
-          DEFAULT_BRANCH=$(git remote show sm7150 | \
-            awk '/HEAD branch/ {print $NF}')
-
-          test -n "$DEFAULT_BRANCH"
-
-          git fetch sm7150 "$DEFAULT_BRANCH"
-
-          git reset --hard "sm7150/$DEFAULT_BRANCH"
-
-      # 5. Configure Redmi Note 10 Pro
-      - name: Configure xiaomi-sweet
+      - name: Check kernel branch
+        if: matrix.version == 'default'
         run: |
-          cp xiaomi-sweet.cfg \
-            ~/.config/pmbootstrap_v3.cfg
+          DEFAULT_BRANCH=$(curl -s https://api.github.com/repos/sm7150-mainline/linux | jq -r '.default_branch')
+          echo "Default branch is $DEFAULT_BRANCH"
+          echo "KERNEL_BRANCH=$DEFAULT_BRANCH" >> $GITHUB_ENV
 
-          pmbootstrap config device xiaomi-sweet
-          pmbootstrap config ui console
-          pmbootstrap config ui_extras False
-          pmbootstrap config hostname redmi-server
-          pmbootstrap config nonfree_firmware True
+      - name: Clone kernel sources
+        run: |
+          git clone https://github.com/sm7150-mainline/linux.git --single-branch --branch ${{ env.KERNEL_BRANCH }} --depth 1
 
-          pmbootstrap config extra_packages \
-            openssh,python3,py3-pip,git,bash,htop,tmux
+      - name: Choose any SM7150 device in pmbootstrap to build kernel
+        run: |
+          cp xiaomi-davinci.cfg ~/.config/pmbootstrap_v3.cfg
+          pmbootstrap config device xiaomi-davinci
+          pmbootstrap config device
 
-          pmbootstrap config timezone Europe/Chisinau
-
-          test "$(pmbootstrap config device)" = "xiaomi-sweet"
-
-          pmbootstrap status
-
-      # 6. Inspect configuration
       - name: Debug pmbootstrap configuration
         run: |
           pmbootstrap --version
           pmbootstrap config device
-          pmbootstrap config aports
-
           cat ~/.config/pmbootstrap_v3.cfg
-
           find ~/.config -iname '*pmbootstrap*'
 
-      # 7. Inspect package repository
       - name: Debug pmaports
         run: |
-          PORTS="$HOME/.local/var/pmbootstrap/cache_git/pmaports"
-
+          pmbootstrap config aports
+          PORTS="$(pmbootstrap config aports | tail -n 1)"
           git -C "$PORTS" log -1
+          find "$PORTS" -path '*/abuild/APKBUILD' -print
 
-          find "$PORTS" \
-            -path '*/abuild/APKBUILD' \
-            -print
-
-      # 8. Fix and prepare package dependencies
       - name: Prepare build dependencies
         run: |
           PORTS="$HOME/.local/var/pmbootstrap/cache_git/pmaports"
@@ -120,94 +83,63 @@ jobs:
 
           cat "$PORTS/temp/abuild/APKBUILD"
 
-          pmbootstrap build --lax --arch=x86_64 abuild
+          pmbootstrap build --lax --arch=x86_64 abuild || {
+            tail -n 300 "$HOME/.local/var/pmbootstrap/log.txt"
+            exit 1
+          }
 
-          pmbootstrap build --lax --arch=aarch64 abuild
+          pmbootstrap build --lax --arch=aarch64 abuild || {
+            tail -n 300 "$HOME/.local/var/pmbootstrap/log.txt"
+            exit 1
+          }
 
-      # 9. Determine the default kernel branch
-      - name: Check kernel branch
-        run: |
-          DEFAULT_BRANCH=$(curl -fsSL \
-            https://api.github.com/repos/sm7150-mainline/linux \
-            | jq -er '.default_branch')
-
-          test -n "$DEFAULT_BRANCH"
-
-          echo "Default branch: $DEFAULT_BRANCH"
-
-          echo "KERNEL_BRANCH=$DEFAULT_BRANCH" >> "$GITHUB_ENV"
-
-      # 10. Download kernel sources
-      - name: Clone kernel sources
-        run: |
-          git clone \
-            https://github.com/sm7150-mainline/linux.git \
-            --single-branch \
-            --branch "$KERNEL_BRANCH" \
-            --depth 1
-
-      # 11. Compile ARM64 Linux kernel
       - name: Compile kernel with envkernel
         run: |
           cd linux
-
           shopt -s expand_aliases
-
           source ../pmbootstrap/helpers/envkernel.sh
-
           make defconfig sm7150.config
-
           make -j$(nproc)
+          pmbootstrap build --lax --envkernel linux-postmarketos-qcom-sm7150
 
-          pmbootstrap build \
-            --lax \
-            --envkernel \
-            linux-postmarketos-qcom-sm7150
-
-      # 12. Create output directory
       - name: Create artifact directory
         run: |
-          mkdir -p out
+          mkdir out
 
-      # 13. Generate Redmi Note 10 Pro image
       - name: Build xiaomi-sweet
         run: |
+          cp xiaomi-sweet.cfg ~/.config/pmbootstrap_v3.cfg
+
           pmbootstrap config device xiaomi-sweet
           pmbootstrap config ui console
-
-          test "$(pmbootstrap config device)" = "xiaomi-sweet"
+          pmbootstrap config ui_extras False
 
           pmbootstrap status
 
-          pmbootstrap install --password 147147
+          test "$(pmbootstrap config device)" = "xiaomi-sweet"
+
+          pmbootstrap install --password 147147 || {
+            tail -n 300 "$HOME/.local/var/pmbootstrap/log.txt"
+            exit 1
+          }
 
           pmbootstrap export
 
-          ls -lh /tmp/postmarketOS-export/
+          cp /tmp/postmarketOS-export/boot.img out/boot-xiaomi-sweet.img
+          cp /tmp/postmarketOS-export/xiaomi-sweet.img out/rootfs-xiaomi-sweet.img
 
-          cp /tmp/postmarketOS-export/boot.img \
-            out/boot-xiaomi-sweet.img
-
-          cp /tmp/postmarketOS-export/xiaomi-sweet.img \
-            out/rootfs-xiaomi-sweet.img
-
-          xz -T2 -6 -v out/rootfs-xiaomi-sweet.img
+          xz -T0 -9e -v out/rootfs-xiaomi-sweet.img
 
           ls -lh out/
 
-          cd out
-          sha256sum *.img *.img.xz > SHA256SUMS
-
-      # 14. Upload installation images
       - name: Upload xiaomi-sweet artifacts
         uses: actions/upload-artifact@v4
         with:
           name: xiaomi-sweet-${{ env.KERNEL_BRANCH }}
-          path: out/
+          path: out/*-sweet.img*
           retention-days: 7
           if-no-files-found: error
 
-      # 15. Print diagnostic information
       - name: Print pmbootstrap logs on failure
         if: failure()
         run: |
@@ -216,16 +148,3 @@ jobs:
           if [ -f "$LOG" ]; then
             tail -n 500 "$LOG"
           fi
-
-          df -h
-          free -h
-
-      # 16. Upload diagnostic logs
-      - name: Upload build failure logs
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-error-logs
-          path: ~/.local/var/pmbootstrap/log.txt
-          retention-days: 7
-          if-no-files-found: ignore
