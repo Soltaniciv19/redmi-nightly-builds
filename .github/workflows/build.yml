@@ -314,6 +314,44 @@ jobs:
 
           grep -n 'firmware-xiaomi-sweet' "$DEVICE_APKBUILD" || true
 
+
+      - name: Fix missing deviceinfo schema
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PMAPORTS="$(pmbootstrap config aports)"
+
+          echo "Pmaports directory: $PMAPORTS"
+
+          if [ ! -d "$PMAPORTS" ]; then
+            echo "ERROR: Pmaports directory not found"
+            exit 1
+          fi
+
+          SCHEMA="$PMAPORTS/deviceinfo_schema.toml"
+
+          if [ ! -s "$SCHEMA" ]; then
+            echo "Missing deviceinfo schema. Downloading..."
+
+            curl --fail --location --retry 3 \
+              "https://gitlab.postmarketos.org/postmarketOS/pmaports/-/raw/367d72c17e326994f71229d730af785d90db8947/deviceinfo_schema.toml" \
+              -o "$SCHEMA"
+          fi
+
+          python3 -c "
+          import tomllib
+          with open('$SCHEMA', 'rb') as f:
+              tomllib.load(f)
+          print('Deviceinfo schema validated successfully')
+          "
+
+          echo "pmbootstrap version:"
+          pmbootstrap --version
+
+          echo "Pmaports commit:"
+          git -C "$PMAPORTS" log -1 --oneline
+
       # 15. Compile custom kernel
       - name: Compile kernel with envkernel
         run: |
