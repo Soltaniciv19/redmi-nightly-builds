@@ -7,7 +7,8 @@ on:
     - cron: '0 0 * * 5'
 
 env:
-  KERNEL_BRANCH: next
+  KERNEL_BRANCH: v6.13
+  PMAPORTS_BRANCH: v6.13
 
 jobs:
   build-image:
@@ -36,41 +37,80 @@ jobs:
       - name: Set up pmaports
         run: |
           echo -e '\n\n' | pmbootstrap init || true
+
           cd ~/.local/var/pmbootstrap/cache_git/pmaports
+
           git remote add sm7150 https://github.com/sm7150-mainline/pmaports.git
-          DEFAULT_BRANCH=$(git remote show sm7150 | awk '/HEAD branch/ {print $NF}')
-          git fetch sm7150 $DEFAULT_BRANCH
-          git reset --hard sm7150/$DEFAULT_BRANCH
+
+          git fetch sm7150 "$PMAPORTS_BRANCH"
+          git reset --hard "sm7150/$PMAPORTS_BRANCH"
+
+          echo "Selected pmaports branch: $PMAPORTS_BRANCH"
+
+          git log -1 --oneline
+
+      - name: Validate Redmi Note 10 Pro packages
+        run: |
+          PORTS="$HOME/.local/var/pmbootstrap/cache_git/pmaports"
+
+          for PACKAGE in \
+            device-xiaomi-sweet \
+            firmware-xiaomi-sweet \
+            linux-postmarketos-qcom-sm7150
+          do
+            APKBUILD=$(find "$PORTS/device" \
+              -path "*/$PACKAGE/APKBUILD" \
+              -print -quit)
+
+            if [ -z "$APKBUILD" ]; then
+              echo "ERROR: Package $PACKAGE not found"
+              exit 1
+            fi
+
+            echo "Found: $APKBUILD"
+          done
+
+      - name: Configure xiaomi-sweet
+        run: |
+          mkdir -p ~/.config
+
+          cp xiaomi-sweet.cfg ~/.config/pmbootstrap_v3.cfg
+
+          pmbootstrap config device xiaomi-sweet
+          pmbootstrap config ui console
+          pmbootstrap config ui_extras False
+
+          test "$(pmbootstrap config device)" = "xiaomi-sweet"
+
+          pmbootstrap status
 
       - name: Check kernel branch
-        if: matrix.version == 'default'
         run: |
-          DEFAULT_BRANCH=$(git ls-remote --symref \
-            https://github.com/sm7150-mainline/linux.git HEAD \
-            | awk '/^ref:/ {sub("refs/heads/", "", $2); print $2}')
+          git ls-remote --exit-code --heads \
+            https://github.com/sm7150-mainline/linux.git \
+            "refs/heads/$KERNEL_BRANCH"
 
-          if [ -z "$DEFAULT_BRANCH" ] || [ "$DEFAULT_BRANCH" = "null" ]; then
-            echo "ERROR: Unable to resolve default kernel branch"
-            exit 1
-          fi
-
-          echo "Default branch is $DEFAULT_BRANCH"
-          echo "KERNEL_BRANCH=$DEFAULT_BRANCH" >> "$GITHUB_ENV"
+          echo "Selected kernel branch: $KERNEL_BRANCH"
 
       - name: Clone kernel sources
         run: |
-          echo "Cloning kernel branch: $KERNEL_BRANCH"
-
           git clone https://github.com/sm7150-mainline/linux.git \
             --single-branch \
             --branch "$KERNEL_BRANCH" \
             --depth 1
 
-      - name: Choose any SM7150 device in pmbootstrap to build kernel
+      - name: Validate Redmi kernel device tree
         run: |
-          cp xiaomi-davinci.cfg ~/.config/pmbootstrap_v3.cfg
-          pmbootstrap config device xiaomi-davinci
-          pmbootstrap config device
+          DTS="linux/arch/arm64/boot/dts/qcom/sm7150-xiaomi-sweet.dts"
+
+          if [ ! -f "$DTS" ]; then
+            echo "ERROR: Redmi Note 10 Pro device tree missing"
+            exit 1
+          fi
+
+          echo "Redmi Note 10 Pro device tree found"
+
+          head -n 6 linux/Makefile
 
       - name: Debug pmbootstrap configuration
         run: |
@@ -82,8 +122,11 @@ jobs:
       - name: Debug pmaports
         run: |
           pmbootstrap config aports
+
           PORTS="$(pmbootstrap config aports | tail -n 1)"
+
           git -C "$PORTS" log -1
+
           find "$PORTS" -path '*/abuild/APKBUILD' -print
 
       - name: Prepare build dependencies
@@ -109,20 +152,23 @@ jobs:
       - name: Compile kernel with envkernel
         run: |
           cd linux
+
           shopt -s expand_aliases
+
           source ../pmbootstrap/helpers/envkernel.sh
+
           make defconfig sm7150.config
+
           make -j$(nproc)
+
           pmbootstrap build --lax --envkernel linux-postmarketos-qcom-sm7150
 
       - name: Create artifact directory
         run: |
-          mkdir out
+          mkdir -p out
 
       - name: Build xiaomi-sweet
         run: |
-          cp xiaomi-sweet.cfg ~/.config/pmbootstrap_v3.cfg
-
           pmbootstrap config device xiaomi-sweet
           pmbootstrap config ui console
           pmbootstrap config ui_extras False
@@ -138,7 +184,10 @@ jobs:
 
           pmbootstrap export
 
+          ls -lh /tmp/postmarketOS-export/
+
           cp /tmp/postmarketOS-export/boot.img out/boot-xiaomi-sweet.img
+
           cp /tmp/postmarketOS-export/xiaomi-sweet.img out/rootfs-xiaomi-sweet.img
 
           xz -T0 -9e -v out/rootfs-xiaomi-sweet.img
