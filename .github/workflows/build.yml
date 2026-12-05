@@ -72,11 +72,20 @@ jobs:
 
       - name: Prepare build dependencies
         run: |
+          PORTS="$HOME/.local/var/pmbootstrap/cache_git/pmaports"
+
+          sed -i \
+          's|https://gitlab.alpinelinux.org/alpine/abuild/-/archive/[^/]*/|https://distfiles.alpinelinux.org/distfiles/v3.19/|g' \
+          "$PORTS/temp/abuild/APKBUILD"
+
+          cat "$PORTS/temp/abuild/APKBUILD"
+
           pmbootstrap build --lax abuild || {
           tail -n 300 "$HOME/.local/var/pmbootstrap/log.txt"
           exit 1
           }
 
+          
       - name: Compile kernel with envkernel
         run: |
           cd linux
