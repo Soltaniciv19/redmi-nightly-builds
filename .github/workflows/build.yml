@@ -45,13 +45,26 @@ jobs:
       - name: Check kernel branch
         if: matrix.version == 'default'
         run: |
-          DEFAULT_BRANCH=$(curl -s https://api.github.com/repos/sm7150-mainline/linux | jq -r '.default_branch')
+          DEFAULT_BRANCH=$(git ls-remote --symref \
+            https://github.com/sm7150-mainline/linux.git HEAD \
+            | awk '/^ref:/ {sub("refs/heads/", "", $2); print $2}')
+
+          if [ -z "$DEFAULT_BRANCH" ] || [ "$DEFAULT_BRANCH" = "null" ]; then
+            echo "ERROR: Unable to resolve default kernel branch"
+            exit 1
+          fi
+
           echo "Default branch is $DEFAULT_BRANCH"
-          echo "KERNEL_BRANCH=$DEFAULT_BRANCH" >> $GITHUB_ENV
+          echo "KERNEL_BRANCH=$DEFAULT_BRANCH" >> "$GITHUB_ENV"
 
       - name: Clone kernel sources
         run: |
-          git clone https://github.com/sm7150-mainline/linux.git --single-branch --branch ${{ env.KERNEL_BRANCH }} --depth 1
+          echo "Cloning kernel branch: $KERNEL_BRANCH"
+
+          git clone https://github.com/sm7150-mainline/linux.git \
+            --single-branch \
+            --branch "$KERNEL_BRANCH" \
+            --depth 1
 
       - name: Choose any SM7150 device in pmbootstrap to build kernel
         run: |
