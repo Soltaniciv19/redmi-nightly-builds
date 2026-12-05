@@ -63,9 +63,19 @@ jobs:
           cat ~/.config/pmbootstrap.cfg
           find ~/.config -iname '*pmbootstrap*'
 
+      - name: Debug pmaports
+        run: |
+          pmbootstrap config aports
+          PORTS="$(pmbootstrap config aports | tail -n 1)"
+          git -C "$PORTS" log -1
+          find "$PORTS" -path '*/abuild/APKBUILD' -print
+
       - name: Prepare build dependencies
         run: |
-          pmbootstrap build --lax abuild
+          pmbootstrap build --lax abuild || {
+          tail -n 300 "$HOME/.local/var/pmbootstrap/log.txt"
+          exit 1
+          }
 
       - name: Compile kernel with envkernel
         run: |
