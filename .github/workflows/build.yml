@@ -79,8 +79,10 @@ jobs:
           pmbootstrap config device xiaomi-sweet
           pmbootstrap config ui console
           pmbootstrap config ui_extras False
+          pmbootstrap config boot_size 512
 
           test "$(pmbootstrap config device)" = "xiaomi-sweet"
+          test "$(pmbootstrap config boot_size)" = "512"
 
           pmbootstrap status
 
