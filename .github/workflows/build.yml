@@ -20,20 +20,27 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Check out repository
       - name: Check out build configurations
         uses: actions/checkout@v4
 
+      # 2. Configure placeholders
       - name: Substitute placeholders in configs
         run: |
           find . -type f -name "*.cfg" -exec sed -i "s|HOME|$(echo $HOME)|;s|NPROC|$(nproc)|" {} +
 
+      # 3. Install pmbootstrap
       - name: Install pmbootstrap from git
         run: |
           git clone --depth=1 https://gitlab.postmarketos.org/postmarketOS/pmbootstrap.git
+
           mkdir -p ~/.local/bin
+
           ln -s "$PWD/pmbootstrap/pmbootstrap.py" ~/.local/bin/pmbootstrap
+
           pmbootstrap --version
 
+      # 4. Prepare custom pmaports
       - name: Set up pmaports
         run: |
           echo -e '\n\n' | pmbootstrap init || true
@@ -43,12 +50,14 @@ jobs:
           git remote add sm7150 https://github.com/sm7150-mainline/pmaports.git
 
           git fetch sm7150 "$PMAPORTS_BRANCH"
+
           git reset --hard "sm7150/$PMAPORTS_BRANCH"
 
           echo "Selected pmaports branch: $PMAPORTS_BRANCH"
 
           git log -1 --oneline
 
+      # 5. Validate required packages
       - name: Validate Redmi Note 10 Pro packages
         run: |
           PORTS="$HOME/.local/var/pmbootstrap/cache_git/pmaports"
@@ -70,6 +79,7 @@ jobs:
             echo "Found: $APKBUILD"
           done
 
+      # 6. Configure target device
       - name: Configure xiaomi-sweet
         run: |
           mkdir -p ~/.config
@@ -80,12 +90,14 @@ jobs:
           pmbootstrap config ui console
           pmbootstrap config ui_extras False
           pmbootstrap config boot_size 512
+          pmbootstrap config build_pkgs_on_install True
 
           test "$(pmbootstrap config device)" = "xiaomi-sweet"
           test "$(pmbootstrap config boot_size)" = "512"
 
           pmbootstrap status
 
+      # 7. Validate kernel branch
       - name: Check kernel branch
         run: |
           git ls-remote --exit-code --heads \
@@ -94,6 +106,7 @@ jobs:
 
           echo "Selected kernel branch: $KERNEL_BRANCH"
 
+      # 8. Download kernel sources
       - name: Clone kernel sources
         run: |
           git clone https://github.com/sm7150-mainline/linux.git \
@@ -101,6 +114,7 @@ jobs:
             --branch "$KERNEL_BRANCH" \
             --depth 1
 
+      # 9. Validate device tree
       - name: Validate Redmi kernel device tree
         run: |
           DTS="linux/arch/arm64/boot/dts/qcom/sm7150-xiaomi-sweet.dts"
@@ -114,11 +128,14 @@ jobs:
 
           head -n 6 linux/Makefile
 
+      # 10. Debug configuration
       - name: Debug pmbootstrap configuration
         run: |
           pmbootstrap --version
           pmbootstrap config device
+
           cat ~/.config/pmbootstrap_v3.cfg
+
           find ~/.config -iname '*pmbootstrap*'
 
       - name: Debug pmaports
@@ -131,6 +148,7 @@ jobs:
 
           find "$PORTS" -path '*/abuild/APKBUILD' -print
 
+      # 11. Fix and build abuild
       - name: Prepare build dependencies
         run: |
           PORTS="$HOME/.local/var/pmbootstrap/cache_git/pmaports"
@@ -151,6 +169,152 @@ jobs:
             exit 1
           }
 
+      # 12. NEW: Inspect firmware definitions
+      - name: Inspect Xiaomi Sweet firmware packages
+        run: |
+          PORTS="$HOME/.local/var/pmbootstrap/cache_git/pmaports"
+
+          DEVICE_APKBUILD=$(find "$PORTS" \
+            -path '*/device-xiaomi-sweet/APKBUILD' \
+            -print -quit)
+
+          FIRMWARE_APKBUILD=$(find "$PORTS" \
+            -path '*/firmware-xiaomi-sweet/APKBUILD' \
+            -print -quit)
+
+          test -f "$DEVICE_APKBUILD"
+          test -f "$FIRMWARE_APKBUILD"
+
+          echo "Device APKBUILD:"
+          cat "$DEVICE_APKBUILD"
+
+          echo "Firmware APKBUILD:"
+          cat "$FIRMWARE_APKBUILD"
+
+          echo "DEVICE_APKBUILD=$DEVICE_APKBUILD" >> "$GITHUB_ENV"
+          echo "FIRMWARE_APKBUILD=$FIRMWARE_APKBUILD" >> "$GITHUB_ENV"
+
+      # 13. NEW: Force firmware package build
+      - name: Build Xiaomi Sweet firmware
+        run: |
+          pmbootstrap build \
+            --lax \
+            --force \
+            --arch=aarch64 \
+            firmware-xiaomi-sweet || {
+              tail -n 300 "$HOME/.local/var/pmbootstrap/log.txt"
+              exit 1
+            }
+
+          echo "Generated firmware packages:"
+
+          find "$HOME/.local/var/pmbootstrap/packages" \
+            -type f \
+            -name 'firmware-xiaomi-sweet*.apk' \
+            -print
+
+      # 14. NEW: Fix missing firmware dependencies
+      - name: Fix Xiaomi Sweet firmware dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PACKAGES="$HOME/.local/var/pmbootstrap/packages/edge"
+
+          FIRMWARE_COMPONENTS=(
+            adsp
+            cdsp
+            gpu
+            ipa
+            modem
+            sensors
+            venus
+            wlan
+          )
+
+          MISSING=()
+          FOUND=0
+
+          for COMPONENT in "${FIRMWARE_COMPONENTS[@]}"; do
+            PACKAGE="firmware-xiaomi-sweet-$COMPONENT"
+
+            APK=$(find "$PACKAGES" \
+              -type f \
+              -name "$PACKAGE-[0-9]*.apk" \
+              -print -quit)
+
+            if [ -n "$APK" ]; then
+              echo "Found: $APK"
+              FOUND=$((FOUND + 1))
+            else
+              echo "Missing: $PACKAGE"
+              MISSING+=("$COMPONENT")
+            fi
+          done
+
+          COMBINED_APK=$(find "$PACKAGES" \
+            -type f \
+            -name 'firmware-xiaomi-sweet-[0-9]*.apk' \
+            -print -quit)
+
+          if [ "${#MISSING[@]}" -eq 0 ]; then
+
+            echo "All split firmware packages are available."
+            echo "No dependency changes required."
+
+          elif [ "$FOUND" -eq 0 ] && [ -n "$COMBINED_APK" ]; then
+
+            echo "Detected combined firmware packaging."
+            echo "Combined package: $COMBINED_APK"
+
+            python3 - "$DEVICE_APKBUILD" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          original = path.read_text()
+
+          pattern = (
+              r"firmware-xiaomi-sweet-"
+              r"(?:adsp|cdsp|gpu|ipa|modem|sensors|venus|wlan)"
+              r"\b"
+          )
+
+          updated = re.sub(
+              pattern,
+              "firmware-xiaomi-sweet",
+              original,
+          )
+
+          updated = re.sub(
+              r"(firmware-xiaomi-sweet)(?:\s+firmware-xiaomi-sweet\b)+",
+              r"\1",
+              updated,
+          )
+
+          path.write_text(updated)
+
+          print(updated)
+          PY
+
+            echo "Device firmware dependencies updated."
+
+          else
+
+            echo "ERROR: Incomplete firmware package build."
+            echo "Missing components: ${MISSING[*]}"
+            echo "Cannot safely resolve firmware dependencies."
+
+            exit 1
+
+          fi
+
+          echo "Final device firmware dependencies:"
+
+          grep -n 'firmware-xiaomi-sweet' "$DEVICE_APKBUILD" || true
+
+      # 15. Compile custom kernel
       - name: Compile kernel with envkernel
         run: |
           cd linux
@@ -160,7 +324,7 @@ jobs:
             sed -i '/^KBUILD_CFLAGS += -fshort-wchar$/a KBUILD_CFLAGS += -fno-builtin-wcslen' Makefile
           fi
 
-          # Verify that the patch was applied
+          # Verify kernel patch
           grep -n -- '-fno-builtin-wcslen' Makefile
 
           shopt -s expand_aliases
@@ -171,22 +335,47 @@ jobs:
 
           make -j$(nproc)
 
-          pmbootstrap build --lax --envkernel linux-postmarketos-qcom-sm7150
+          pmbootstrap build \
+            --lax \
+            --envkernel \
+            linux-postmarketos-qcom-sm7150
 
-          
+      # 16. NEW: Rebuild device APK
+      - name: Rebuild Xiaomi Sweet device package
+        run: |
+          pmbootstrap build \
+            --lax \
+            --force \
+            --arch=aarch64 \
+            device-xiaomi-sweet || {
+              tail -n 300 "$HOME/.local/var/pmbootstrap/log.txt"
+              exit 1
+            }
+
+          echo "Generated device packages:"
+
+          find "$HOME/.local/var/pmbootstrap/packages" \
+            -type f \
+            -name 'device-xiaomi-sweet*.apk' \
+            -print
+
+      # 17. Create artifact directory
       - name: Create artifact directory
         run: |
           mkdir -p out
 
+      # 18. Build postmarketOS installation image
       - name: Build xiaomi-sweet
         run: |
           pmbootstrap config device xiaomi-sweet
           pmbootstrap config ui console
           pmbootstrap config ui_extras False
+          pmbootstrap config boot_size 512
 
           pmbootstrap status
 
           test "$(pmbootstrap config device)" = "xiaomi-sweet"
+          test "$(pmbootstrap config boot_size)" = "512"
 
           pmbootstrap install --password 147147 || {
             tail -n 300 "$HOME/.local/var/pmbootstrap/log.txt"
@@ -197,14 +386,17 @@ jobs:
 
           ls -lh /tmp/postmarketOS-export/
 
-          cp /tmp/postmarketOS-export/boot.img out/boot-xiaomi-sweet.img
+          cp /tmp/postmarketOS-export/boot.img \
+            out/boot-xiaomi-sweet.img
 
-          cp /tmp/postmarketOS-export/xiaomi-sweet.img out/rootfs-xiaomi-sweet.img
+          cp /tmp/postmarketOS-export/xiaomi-sweet.img \
+            out/rootfs-xiaomi-sweet.img
 
           xz -T0 -9e -v out/rootfs-xiaomi-sweet.img
 
           ls -lh out/
 
+      # 19. Upload installation images
       - name: Upload xiaomi-sweet artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -213,6 +405,7 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+      # 20. Print logs on failure
       - name: Print pmbootstrap logs on failure
         if: failure()
         run: |
